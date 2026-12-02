@@ -1,0 +1,14 @@
+# Compiled output
+out/
+bin/
+build/
+*.class
+
+# IDE files
+.idea/
+*.iml
+nbproject/private/
+
+# OS files
+.DS_Store
+Thumbs.db
