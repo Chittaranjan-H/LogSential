@@ -1,29 +1,37 @@
 package logsentinel.service;
 
-import logsentinel.model.Alert;
-import logsentinel.model.LogEntry;
-import logsentinel.model.Severity;
-import logsentinel.rules.AlertRule;
-import logsentinel.rules.BruteForceRule;
-import logsentinel.rules.CompromiseRule;
-import logsentinel.rules.OffHoursRule;
-import logsentinel.rules.PasswordSprayRule;
-
 import java.util.Arrays;
 import java.util.Collections;
+import java.util.Comparator;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.stream.Collectors;
+import logsentinel.model.Alert;
+import logsentinel.model.AlertRule;
+import logsentinel.model.BruteForceRule;
+import logsentinel.model.CompromiseRule;
+import logsentinel.model.LogEntry;
+import logsentinel.model.LogSummary;
+import logsentinel.model.OffHoursRule;
+import logsentinel.model.PasswordSprayRule;
+import logsentinel.model.Severity;
 
 /**
- * Core detection engine and analytics service.
- * Demonstrates Polymorphism by running a list of AlertRule instances through their
- * common abstract parent type, and Functional Programming via Java 8 Streams.
+ * Coordinates intrusion detection by running all registered AlertRule objects against log entries.
+ * Also builds summary statistics and hourly failure distributions using Java streams.
  */
 public class LogAnalyzer {
 
+    // Total number of hours in a day (0 through 23) for the hourly chart map
+    private static final int HOURS_IN_DAY = 24;
+
+    // OOP: polymorphism - holds AlertRule base references pointing to four concrete rule subclasses
     private final List<AlertRule> rules;
 
+    /**
+     * Initializes the analyzer with all four standard intrusion detection rules.
+     */
     public LogAnalyzer() {
         this.rules = Collections.unmodifiableList(Arrays.asList(
                 new BruteForceRule(),
@@ -34,82 +42,102 @@ public class LogAnalyzer {
     }
 
     /**
-     * Evaluates all registered detection rules polymorphically and sorts alerts
-     * with the highest severity first.
+     * Evaluates every detection rule against the log entries and returns sorted alerts.
+     *
+     * @param entries parsed or live login entries
+     * @return alerts sorted Critical first, then High, then Medium, and earliest time first
      */
+    // OOP: method overloading (analyzes with no minimum filter)
     public List<Alert> analyze(List<LogEntry> entries) {
         if (entries == null || entries.isEmpty()) {
             return Collections.emptyList();
         }
 
+        // FUNCTIONAL: flatMap combines each rule's alerts into one stream, then sorts by severity desc and time asc
         return rules.stream()
                 .flatMap(rule -> rule.evaluate(entries).stream())
-                .sorted()
+                .sorted(Comparator.comparing(Alert::getSeverity)
+                        .reversed()
+                        .thenComparing(Alert::getTime))
                 .collect(Collectors.toList());
     }
 
     /**
-     * Filters alerts to include only those matching or exceeding the chosen severity.
-     * Passing null returns all alerts.
+     * Analyzes log entries and returns only alerts meeting the given minimum severity.
+     *
+     * @param entries parsed or live login entries
+     * @param minimum minimum severity threshold to keep
+     * @return filtered and sorted alerts
      */
-    public List<Alert> filterAlerts(List<Alert> alerts, Severity minimumSeverity) {
-        if (alerts == null || alerts.isEmpty()) {
-            return Collections.emptyList();
+    // OOP: method overloading (same method name with an extra Severity filter parameter)
+    public List<Alert> analyze(List<LogEntry> entries, Severity minimum) {
+        List<Alert> allAlerts = analyze(entries);
+        if (minimum == null) {
+            return allAlerts;
         }
-
-        return alerts.stream()
-                .filter(alert -> alert.getSeverity().isAtLeast(minimumSeverity))
-                .sorted()
+        // FUNCTIONAL: keep only alerts whose severity is at least the chosen minimum
+        return allAlerts.stream()
+                .filter(alert -> alert.getSeverity().isAtLeast(minimum))
                 .collect(Collectors.toList());
     }
 
-    public long countSuccessfulLogins(List<LogEntry> entries) {
-        if (entries == null) {
-            return 0;
-        }
-        return entries.stream().filter(LogEntry::isSuccess).count();
-    }
-
-    public long countFailedLogins(List<LogEntry> entries) {
-        if (entries == null) {
-            return 0;
-        }
-        return entries.stream().filter(entry -> !entry.isSuccess()).count();
-    }
-
-    public long countUniqueIps(List<LogEntry> entries) {
-        if (entries == null) {
-            return 0;
-        }
-        return entries.stream().map(LogEntry::getIpAddress).distinct().count();
-    }
-
-    public long countUniqueUsernames(List<LogEntry> entries) {
-        if (entries == null) {
-            return 0;
-        }
-        return entries.stream().map(LogEntry::getUsername).distinct().count();
-    }
-
-    public long countAlertsBySeverity(List<Alert> alerts, Severity severity) {
-        if (alerts == null || severity == null) {
-            return 0;
-        }
-        return alerts.stream().filter(alert -> alert.getSeverity() == severity).count();
-    }
-
     /**
-     * Groups failed login attempts by hour of day (0-23) using Java 8 Streams.
+     * Computes summary counts and a 24-hour map of failed logins per hour.
+     *
+     * @param entries   all log entries in the store
+     * @param allAlerts all unfiltered alerts produced for those entries
+     * @return immutable LogSummary snapshot
      */
-    public Map<Integer, Long> getHourlyFailedCounts(List<LogEntry> entries) {
-        if (entries == null || entries.isEmpty()) {
-            return Collections.emptyMap();
-        }
-        return entries.stream()
+    public LogSummary summarize(List<LogEntry> entries, List<Alert> allAlerts) {
+        // FUNCTIONAL: count failed logins using filter and count
+        long failedLogins = entries.stream()
+                .filter(entry -> !entry.isSuccess())
+                .count();
+
+        // FUNCTIONAL: count distinct IP addresses using map, distinct, and count
+        long distinctIps = entries.stream()
+                .map(LogEntry::getIp)
+                .distinct()
+                .count();
+
+        // FUNCTIONAL: count distinct usernames using map, distinct, and count
+        long distinctUsers = entries.stream()
+                .map(LogEntry::getUsername)
+                .distinct()
+                .count();
+
+        // FUNCTIONAL: group all alerts by severity and count each severity
+        Map<Severity, Long> alertCounts = allAlerts.stream()
+                .collect(Collectors.groupingBy(Alert::getSeverity, Collectors.counting()));
+
+        // FUNCTIONAL: group failed logins by hour of day (0..23) and count each hour
+        Map<Integer, Long> rawHourlyFailures = entries.stream()
                 .filter(entry -> !entry.isSuccess())
                 .collect(Collectors.groupingBy(
                         entry -> entry.getTimestamp().getHour(),
-                        Collectors.counting()
-                ));
+                        Collectors.counting()));
+
+        Map<Integer, Long> failuresPerHour = buildCompleteHourlyMap(rawHourlyFailures);
+
+        return new LogSummary(
+                entries.size(),
+                failedLogins,
+                distinctIps,
+                distinctUsers,
+                allAlerts.size(),
+                alertCounts.getOrDefault(Severity.CRITICAL, 0L),
+                alertCounts.getOrDefault(Severity.HIGH, 0L),
+                alertCounts.getOrDefault(Severity.MEDIUM, 0L),
+                failuresPerHour
+        );
+    }
+
+    // Ensures all 24 hours (0..23) exist in the map so the chart and tests always see 24 keys
+    private Map<Integer, Long> buildCompleteHourlyMap(Map<Integer, Long> rawCounts) {
+        Map<Integer, Long> complete = new LinkedHashMap<Integer, Long>();
+        for (int hour = 0; hour < HOURS_IN_DAY; hour++) {
+            complete.put(hour, rawCounts.getOrDefault(hour, 0L));
+        }
+        return complete;
     }
 }

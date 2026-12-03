@@ -1,205 +1,168 @@
 package logsentinel.service;
 
-import logsentinel.model.LogEntry;
-
-import java.io.BufferedReader;
 import java.io.File;
-import java.io.FileInputStream;
-import java.io.FileNotFoundException;
 import java.io.IOException;
-import java.io.InputStreamReader;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.time.LocalDateTime;
-import java.time.format.DateTimeFormatter;
 import java.time.format.DateTimeParseException;
-import java.time.format.ResolverStyle;
 import java.util.ArrayList;
 import java.util.List;
-import java.util.regex.Pattern;
+import logsentinel.model.LogEntry;
+import logsentinel.util.TimeUtils;
 
 /**
- * Reads and validates login log records from a CSV file using Java standard I/O.
- * Supports UTF-8 (with optional BOM), optional headers, blank lines, and quoted CSV fields.
+ * Parses CSV login log files into immutable LogEntry objects.
+ * Tolerates UTF-8 BOM, blank lines, and an optional header row starting with "timestamp".
  */
 public class LogParser {
 
-    // Strict uuuu-MM-dd pattern rejects impossible dates such as 2026-02-30.
-    private static final DateTimeFormatter STRICT_TIMESTAMP_FORMAT =
-            DateTimeFormatter.ofPattern("uuuu-MM-dd HH:mm:ss").withResolverStyle(ResolverStyle.STRICT);
-
-    private static final Pattern IPV4_PATTERN = Pattern.compile(
-            "^((25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)\\.){3}(25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)$"
-    );
+    // UTF-8 Byte Order Mark that Excel sometimes writes at the start of CSV files
+    private static final String UTF8_BOM = "\uFEFF";
+    // Required number of comma-separated columns per log entry line
+    private static final int EXPECTED_COLUMNS = 4;
+    // Maximum allowed value for an IPv4 address octet
+    private static final int MAX_IPV4_OCTET = 255;
 
     /**
-     * Parses all login entries from the given CSV file.
+     * Reads all lines from a UTF-8 text/CSV file and parses them into LogEntry objects.
      *
-     * @throws IOException if the file cannot be read or contains no log records
-     * @throws IllegalArgumentException if any record has invalid syntax or field values
+     * @param file log file selected by the user
+     * @return list of parsed LogEntry objects
+     * @throws IOException               if the file cannot be read
+     * @throws InvalidLogFormatException if any non-empty data line is malformed
      */
-    public List<LogEntry> parseFile(File file) throws IOException {
-        if (file == null || !file.exists() || !file.isFile()) {
-            throw new FileNotFoundException("Log file not found: " + (file == null ? "null" : file.getPath()));
+    // OOP: method overloading (File input delegates to List<String> parser)
+    public List<LogEntry> parse(File file) throws IOException, InvalidLogFormatException {
+        List<String> lines = Files.readAllLines(file.toPath(), StandardCharsets.UTF_8);
+        return parse(lines);
+    }
+
+    /**
+     * Parses raw text lines into LogEntry objects while tracking real 1-based line numbers.
+     *
+     * @param lines raw lines from a log file
+     * @return list of parsed LogEntry objects
+     * @throws InvalidLogFormatException if any data line fails field validation
+     */
+    public List<LogEntry> parse(List<String> lines) throws InvalidLogFormatException {
+        List<LogEntry> entries = new ArrayList<LogEntry>();
+        if (lines == null || lines.isEmpty()) {
+            return entries;
         }
 
-        List<LogEntry> entries = new ArrayList<>();
+        boolean headerChecked = false;
+        for (int index = 0; index < lines.size(); index++) {
+            int lineNumber = index + 1;
+            String line = lines.get(index);
+            if (line == null) {
+                continue;
+            }
 
-        try (BufferedReader reader = new BufferedReader(
-                new InputStreamReader(new FileInputStream(file), StandardCharsets.UTF_8))) {
+            // Strip Excel BOM if present at the very beginning of the file
+            if (lineNumber == 1 && line.startsWith(UTF8_BOM)) {
+                line = line.substring(1);
+            }
 
-            String line;
-            int lineNumber = 0;
-            boolean checkedHeader = false;
+            String trimmed = line.trim();
+            if (trimmed.isEmpty()) {
+                continue;
+            }
 
-            while ((line = reader.readLine()) != null) {
-                lineNumber++;
-
-                // Strip optional UTF-8 Byte Order Mark (BOM) from the start of the first line.
-                if (lineNumber == 1 && line.startsWith("\uFEFF")) {
-                    line = line.substring(1);
-                }
-
-                if (line.trim().isEmpty()) {
+            // Skip optional header row on the first non-empty line
+            if (!headerChecked) {
+                headerChecked = true;
+                if (trimmed.toLowerCase().startsWith("timestamp")) {
                     continue;
                 }
-
-                List<String> fields = parseCsvLine(line, lineNumber);
-
-                // Skip an optional header row if present as the first non-blank line.
-                if (!checkedHeader) {
-                    checkedHeader = true;
-                    if (isHeaderRow(fields)) {
-                        continue;
-                    }
-                }
-
-                entries.add(buildLogEntry(fields, lineNumber));
             }
-        }
 
-        if (entries.isEmpty()) {
-            throw new IOException("The selected CSV file is empty or contains no login records.");
+            entries.add(parseLine(trimmed, lineNumber));
         }
-
         return entries;
     }
 
-    /**
-     * Splits a single CSV line into fields while respecting double-quoted values
-     * (including commas and escaped quotes "" inside quoted fields).
-     */
-    List<String> parseCsvLine(String line, int lineNumber) {
-        List<String> fields = new ArrayList<>();
-        StringBuilder current = new StringBuilder();
-        boolean inQuotes = false;
-
-        for (int i = 0; i < line.length(); i++) {
-            char ch = line.charAt(i);
-
-            if (inQuotes) {
-                if (ch == '"') {
-                    // Handle escaped quote ("") inside a quoted field.
-                    if (i + 1 < line.length() && line.charAt(i + 1) == '"') {
-                        current.append('"');
-                        i++;
-                    } else {
-                        inQuotes = false;
-                    }
-                } else {
-                    current.append(ch);
-                }
-            } else {
-                if (ch == '"') {
-                    if (current.length() > 0) {
-                        throw new IllegalArgumentException(
-                                "Line " + lineNumber + ": Unexpected quote character inside unquoted field.");
-                    }
-                    inQuotes = true;
-                } else if (ch == ',') {
-                    fields.add(current.toString().trim());
-                    current.setLength(0);
-                } else {
-                    current.append(ch);
-                }
-            }
+    // Parses and validates one CSV data line into a LogEntry
+    private LogEntry parseLine(String line, int lineNumber) throws InvalidLogFormatException {
+        String[] parts = line.split(",", -1);
+        if (parts.length != EXPECTED_COLUMNS) {
+            throw new InvalidLogFormatException(
+                    "Line " + lineNumber + ": expected 4 fields but found " + parts.length + " fields.");
         }
 
-        if (inQuotes) {
-            throw new IllegalArgumentException("Line " + lineNumber + ": Unclosed quoted CSV field.");
-        }
+        LocalDateTime timestamp = parseTimestamp(parts[0].trim(), lineNumber);
+        String username = parseUsername(parts[1].trim(), lineNumber);
+        String ip = parseIp(parts[2].trim(), lineNumber);
+        boolean success = parseResult(parts[3].trim(), lineNumber);
 
-        fields.add(current.toString().trim());
-        return fields;
+        return new LogEntry(timestamp, username, ip, success);
     }
 
-    private boolean isHeaderRow(List<String> fields) {
-        if (fields.size() != 4) {
-            return false;
-        }
-        return "timestamp".equalsIgnoreCase(fields.get(0))
-                && "username".equalsIgnoreCase(fields.get(1))
-                && ("ip".equalsIgnoreCase(fields.get(2)) || "ip_address".equalsIgnoreCase(fields.get(2)))
-                && "result".equalsIgnoreCase(fields.get(3));
-    }
-
-    private LogEntry buildLogEntry(List<String> fields, int lineNumber) {
-        if (fields.size() != 4) {
-            throw new IllegalArgumentException(
-                    "Line " + lineNumber + ": Expected 4 CSV columns (timestamp,username,ip,result), found "
-                            + fields.size() + ".");
-        }
-
-        LocalDateTime timestamp = parseTimestamp(fields.get(0), lineNumber);
-        String username = validateUsername(fields.get(1), lineNumber);
-        String ipAddress = validateIpv4(fields.get(2), lineNumber);
-        boolean success = parseResult(fields.get(3), lineNumber);
-
-        return new LogEntry(timestamp, username, ipAddress, success);
-    }
-
-    private LocalDateTime parseTimestamp(String raw, int lineNumber) {
-        if (raw.isEmpty()) {
-            throw new IllegalArgumentException("Line " + lineNumber + ": Timestamp cannot be empty.");
-        }
+    // Parses timestamp in yyyy-MM-dd HH:mm:ss format
+    private LocalDateTime parseTimestamp(String rawTime, int lineNumber) throws InvalidLogFormatException {
         try {
-            return LocalDateTime.parse(raw, STRICT_TIMESTAMP_FORMAT);
+            return TimeUtils.parse(rawTime);
         } catch (DateTimeParseException ex) {
-            throw new IllegalArgumentException(
-                    "Line " + lineNumber + ": Invalid timestamp '" + raw
-                            + "'. Expected format yyyy-MM-dd HH:mm:ss.");
+            throw new InvalidLogFormatException(
+                    "Line " + lineNumber + ": invalid timestamp '" + rawTime
+                            + "' (expected yyyy-MM-dd HH:mm:ss).",
+                    ex);
         }
     }
 
-    private String validateUsername(String raw, int lineNumber) {
-        if (raw.isEmpty()) {
-            throw new IllegalArgumentException("Line " + lineNumber + ": Missing username.");
+    // Ensures the username field is present
+    private String parseUsername(String rawUser, int lineNumber) throws InvalidLogFormatException {
+        if (rawUser.isEmpty()) {
+            throw new InvalidLogFormatException("Line " + lineNumber + ": username must not be empty.");
         }
-        for (int i = 0; i < raw.length(); i++) {
-            if (Character.isISOControl(raw.charAt(i))) {
-                throw new IllegalArgumentException(
-                        "Line " + lineNumber + ": Username contains invalid control characters.");
-            }
-        }
-        return raw;
+        return rawUser;
     }
 
-    private String validateIpv4(String raw, int lineNumber) {
-        if (raw.isEmpty() || !IPV4_PATTERN.matcher(raw).matches()) {
-            throw new IllegalArgumentException(
-                    "Line " + lineNumber + ": Invalid IPv4 address '" + raw + "'.");
+    // Validates IPv4 dotted-quad format with octets in 0..255
+    private String parseIp(String rawIp, int lineNumber) throws InvalidLogFormatException {
+        if (!isValidIpv4(rawIp)) {
+            throw new InvalidLogFormatException("Line " + lineNumber + ": invalid IP address '" + rawIp + "'.");
         }
-        return raw;
+        return rawIp;
     }
 
-    private boolean parseResult(String raw, int lineNumber) {
-        if ("SUCCESS".equals(raw)) {
+    // Parses SUCCESS, FAIL, or FAILED (case-insensitive)
+    private boolean parseResult(String rawResult, int lineNumber) throws InvalidLogFormatException {
+        if ("SUCCESS".equalsIgnoreCase(rawResult)) {
             return true;
         }
-        if ("FAIL".equals(raw)) {
+        if ("FAIL".equalsIgnoreCase(rawResult) || "FAILED".equalsIgnoreCase(rawResult)) {
             return false;
         }
-        throw new IllegalArgumentException(
-                "Line " + lineNumber + ": Invalid login result '" + raw
-                        + "'. Expected SUCCESS or FAIL.");
+        throw new InvalidLogFormatException(
+                "Line " + lineNumber + ": invalid result '" + rawResult
+                        + "' (expected SUCCESS, FAIL, or FAILED).");
+    }
+
+    // Checks that an IP string has four numeric octets between 0 and 255
+    private boolean isValidIpv4(String ip) {
+        if (ip.isEmpty()) {
+            return false;
+        }
+        String[] octets = ip.split("\\.", -1);
+        if (octets.length != EXPECTED_COLUMNS) {
+            return false;
+        }
+        for (int i = 0; i < octets.length; i++) {
+            String octet = octets[i];
+            if (octet.isEmpty() || octet.length() > 3) {
+                return false;
+            }
+            for (int c = 0; c < octet.length(); c++) {
+                if (!Character.isDigit(octet.charAt(c))) {
+                    return false;
+                }
+            }
+            int value = Integer.parseInt(octet);
+            if (value < 0 || value > MAX_IPV4_OCTET) {
+                return false;
+            }
+        }
+        return true;
     }
 }

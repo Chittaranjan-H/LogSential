@@ -1,71 +1,37 @@
 package logsentinel.service;
 
-import logsentinel.model.Exportable;
-
 import java.io.BufferedWriter;
 import java.io.File;
-import java.io.FileOutputStream;
 import java.io.IOException;
-import java.io.OutputStreamWriter;
 import java.nio.charset.StandardCharsets;
+import java.nio.file.Files;
 import java.util.List;
+import logsentinel.model.Exportable;
 
 /**
- * Exports Exportable security alerts to a properly escaped UTF-8 CSV file.
+ * Exports any list of Exportable model objects to a UTF-8 CSV file.
+ * Uses Java generics so export logic is independent of concrete alert classes.
  */
 public class AlertExporter {
 
     /**
-     * Writes the provided alerts to the target CSV file.
+     * Writes a header row followed by one CSV line per item using UTF-8 encoding.
      *
-     * @throws IllegalArgumentException if there are no alerts to export
-     * @throws IOException if writing to the file fails
+     * @param file   destination file chosen by the user
+     * @param header header row text without trailing newline
+     * @param items  exportable objects to write
+     * @param <T>    any model type implementing Exportable
+     * @throws IOException if writing to disk fails
      */
-    public void exportToCsv(List<? extends Exportable> items, File targetFile) throws IOException {
-        if (items == null || items.isEmpty()) {
-            throw new IllegalArgumentException("No alerts are available to export.");
-        }
-        if (targetFile == null) {
-            throw new IllegalArgumentException("Target file cannot be null.");
-        }
-
-        try (BufferedWriter writer = new BufferedWriter(
-                new OutputStreamWriter(new FileOutputStream(targetFile), StandardCharsets.UTF_8))) {
-
-            // Write the CSV header row using the first Exportable item's schema.
-            writer.write(formatCsvRow(items.get(0).getCsvHeaders()));
+    // OOP: generic method bounded by Exportable interface
+    public <T extends Exportable> void save(File file, String header, List<T> items) throws IOException {
+        try (BufferedWriter writer = Files.newBufferedWriter(file.toPath(), StandardCharsets.UTF_8)) {
+            writer.write(header);
             writer.newLine();
-
-            for (Exportable item : items) {
-                writer.write(formatCsvRow(item.toCsvFields()));
+            for (T item : items) {
+                writer.write(item.toCsvLine());
                 writer.newLine();
             }
         }
-    }
-
-    private String formatCsvRow(String[] fields) {
-        StringBuilder row = new StringBuilder();
-        for (int i = 0; i < fields.length; i++) {
-            if (i > 0) {
-                row.append(',');
-            }
-            row.append(escapeCsvValue(fields[i]));
-        }
-        return row.toString();
-    }
-
-    /**
-     * Escapes values containing commas, quotes, or line breaks according to CSV rules.
-     */
-    String escapeCsvValue(String value) {
-        if (value == null) {
-            return "";
-        }
-        boolean needsQuotes = value.contains(",") || value.contains("\"")
-                || value.contains("\n") || value.contains("\r");
-        if (!needsQuotes) {
-            return value;
-        }
-        return "\"" + value.replace("\"", "\"\"") + "\"";
     }
 }
